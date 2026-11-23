@@ -1,14 +1,16 @@
 # @hwo/api 生产镜像（多阶段构建）
 # 构建上下文：仓库根目录
-# docker build -f packages/api/Dockerfile -t hwo-api:latest .
+#
+# 设计原则：runtime 阶段保留 prisma CLI + tsx，便于容器内跑 migrate / seed。
+# 多装几百 MB 换部署可靠性（避免 devDependency 在 prod 镜像里丢失）。
 
 # ---------- 1. base ----------
 FROM node:20-alpine AS base
 RUN corepack enable && corepack prepare pnpm@10.5.2 --activate
 WORKDIR /repo
 
-# ---------- 2. deps ----------
-FROM base AS deps
+# ---------- 2. build ----------
+FROM base AS build
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
 COPY packages/api/package.json packages/api/
@@ -16,40 +18,32 @@ COPY packages/worker/package.json packages/worker/
 COPY packages/web/package.json packages/web/
 RUN pnpm install --frozen-lockfile --filter @hwo/api...
 
-# ---------- 3. build ----------
-FROM deps AS build
 COPY packages/shared packages/shared
 COPY packages/api packages/api
-COPY packages/worker packages/worker
-COPY packages/web packages/web
 COPY tsconfig.base.json ./
-# 构建 shared 和 api（api 依赖 shared）
-RUN pnpm --filter @hwo/shared build && \
-    pnpm --filter @hwo/api build && \
-    pnpm --filter @hwo/worker build
+RUN cd /repo/packages/api && npx prisma generate && \
+    pnpm --filter @hwo/shared build && \
+    pnpm --filter @hwo/api build
 
-# ---------- 4. prisma ----------
-FROM build AS prisma
-WORKDIR /repo/packages/api
-# 生成 prisma client（构建时执行）
-RUN npx prisma generate
-
-# ---------- 5. runtime ----------
-FROM node:20-alpine AS runtime
+# ---------- 3. runtime ----------
+FROM base AS runtime
 ENV NODE_ENV=production
 WORKDIR /app
 
-# 仅拷贝运行所需文件
-COPY --from=prisma /repo/package.json /repo/pnpm-workspace.yaml /repo/tsconfig.base.json ./
-COPY --from=prisma /repo/packages/api/package.json packages/api/package.json
-COPY --from=prisma /repo/packages/api/dist packages/api/dist
-COPY --from=prisma /repo/packages/api/prisma packages/api/prisma
-COPY --from=prisma /repo/packages/shared/package.json packages/shared/package.json
-COPY --from=prisma /repo/packages/shared/dist packages/shared/dist
-# prisma client 在 node_modules/.prisma 里
-COPY --from=prisma /repo/node_modules/.prisma node_modules/.prisma
-COPY --from=prisma /repo/node_modules/@prisma node_modules/@prisma
-COPY --from=prisma /repo/node_modules/.pnpm node_modules/.pnpm
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
+COPY packages/shared/package.json packages/shared/package.json
+COPY packages/api/package.json packages/api/package.json
+
+# 不使用 --prod，保留 prisma CLI / tsx（devDependencies）以便 migrate / seed
+RUN pnpm install --frozen-lockfile --filter @hwo/api...
+
+# 复制构建产物 + prisma schema（runtime 容器内可直接跑 prisma migrate / seed）
+COPY --from=build /repo/packages/api/dist packages/api/dist
+COPY --from=build /repo/packages/api/prisma packages/api/prisma
+COPY --from=build /repo/packages/shared/dist packages/shared/dist
+
+# 重新生成 Prisma Client（确保 runtime node_modules 与当前平台对齐）
+RUN cd /app/packages/api && npx prisma generate
 
 EXPOSE 3000
 CMD ["node", "packages/api/dist/main.js"]
